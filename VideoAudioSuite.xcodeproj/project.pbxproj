@@ -36,6 +36,7 @@
 		T10000010000000000000002 /* OperationExecutorTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = T20000010000000000000002 /* OperationExecutorTests.swift */; };
 		T10000010000000000000003 /* OperationTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = T20000010000000000000003 /* OperationTests.swift */; };
 		T10000010000000000000004 /* MediaFileTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = T20000010000000000000004 /* MediaFileTests.swift */; };
+		T10000010000000000000007 /* RealFFmpegTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = T20000010000000000000007 /* RealFFmpegTests.swift */; };
 		T10000010000000000000005 /* AppStateTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = T20000010000000000000005 /* AppStateTests.swift */; };
 		T10000010000000000000006 /* FavoritesStoreTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = T20000010000000000000006 /* FavoritesStoreTests.swift */; };
 		U10000010000000000000001 /* VideoAudioSuiteUITests.swift in Sources */ = {isa = PBXBuildFile; fileRef = U20000010000000000000001 /* VideoAudioSuiteUITests.swift */; };
@@ -88,6 +89,7 @@
 		T20000010000000000000002 /* OperationExecutorTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OperationExecutorTests.swift; sourceTree = "<group>"; };
 		T20000010000000000000003 /* OperationTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OperationTests.swift; sourceTree = "<group>"; };
 		T20000010000000000000004 /* MediaFileTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MediaFileTests.swift; sourceTree = "<group>"; };
+		T20000010000000000000007 /* RealFFmpegTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RealFFmpegTests.swift; sourceTree = "<group>"; };
 		T20000010000000000000005 /* AppStateTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppStateTests.swift; sourceTree = "<group>"; };
 		T20000010000000000000006 /* FavoritesStoreTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FavoritesStoreTests.swift; sourceTree = "<group>"; };
 		T30000010000000000000002 /* VideoAudioSuiteTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = VideoAudioSuiteTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
@@ -202,6 +204,7 @@
 				T20000010000000000000005 /* AppStateTests.swift */,
 				T20000010000000000000006 /* FavoritesStoreTests.swift */,
 				T20000010000000000000004 /* MediaFileTests.swift */,
+				T20000010000000000000007 /* RealFFmpegTests.swift */,
 				T20000010000000000000002 /* OperationExecutorTests.swift */,
 				T20000010000000000000003 /* OperationTests.swift */,
 				T20000010000000000000001 /* TestHelpers.swift */,
@@ -370,6 +373,7 @@
 				T10000010000000000000002 /* OperationExecutorTests.swift in Sources */,
 				T10000010000000000000003 /* OperationTests.swift in Sources */,
 				T10000010000000000000004 /* MediaFileTests.swift in Sources */,
+				T10000010000000000000007 /* RealFFmpegTests.swift in Sources */,
 				T10000010000000000000005 /* AppStateTests.swift in Sources */,
 				T10000010000000000000006 /* FavoritesStoreTests.swift in Sources */,
 			);

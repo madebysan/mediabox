@@ -30,7 +30,7 @@ Drop files on the left, pick an operation in the middle (search them, or star fa
 
 ## Install
 
-Install ffmpeg first (`brew install ffmpeg`), then download Mediabox from the [latest release](https://github.com/madebysan/mediabox/releases/latest) and drag it to Applications. It's signed and notarized and updates itself through [Sparkle](https://sparkle-project.org). Enhance Audio also needs the [arnndn models](https://github.com/richardpl/arnndn-models) cloned to `~/arnndn-models`.
+Install ffmpeg first (`brew install ffmpeg`), then download Mediabox from the [latest release](https://github.com/madebysan/mediabox/releases/latest) and drag it to Applications. It's signed and notarized and updates itself through [Sparkle](https://sparkle-project.org). Enhance Audio also needs the [arnndn models](https://github.com/richardpl/arnndn-models) cloned to `~/arnndn-models`. Burn Subtitles needs a fuller build of ffmpeg: run `brew install ffmpeg-full` and Mediabox uses it when it is there.
 
 ## Build from source
 

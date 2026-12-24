@@ -10,24 +10,29 @@ class OperationExecutor: ObservableObject {
     @Published var outputURL: URL? = nil
     @Published var error: FFmpegError? = nil
 
-    private var currentProcess: Process? = nil
+    // The job the published state belongs to
+    private var currentRun: FFmpegRun? = nil
     private var totalDuration: Double = 0
+
+    // Jobs run one after another, so a new one starts only once a cancelled ffmpeg has ended
+    // and its leftovers are gone
+    private let queue = DispatchQueue(label: "OperationExecutor", qos: .userInitiated)
 
     private init() {}
 
-    // Cancel the current operation
+    // Cancel the current operation. Its partial output is removed now, and what is left of it
+    // when ffmpeg has ended.
     func cancel() {
-        currentProcess?.terminate()
-        currentProcess = nil
+        currentRun?.cancel()
         isProcessing = false
         progress = 0
         currentOperation = ""
-
-        // Clean up partial output file
-        if let output = outputURL {
-            try? FileManager.default.removeItem(at: output)
-        }
         outputURL = nil
+    }
+
+    // Whether the last operation ignored Cancel and had to be killed
+    var wasForced: Bool {
+        currentRun?.wasForced ?? false
     }
 
     // Execute an operation on a file
@@ -44,6 +49,36 @@ class OperationExecutor: ObservableObject {
         outputURL = nil
         totalDuration = file.duration ?? 0
 
+        let run = FFmpegRun()
+        currentRun = run
+
+        queue.async {
+            let result = self.perform(operation: operation, file: file, config: config, run: run)
+
+            DispatchQueue.main.async {
+                // A job that ends after a newer one started leaves the newer one's state alone
+                if self.currentRun === run {
+                    self.isProcessing = false
+                    switch result {
+                    case .success(let url): self.outputURL = url
+                    case .failure(let err): self.error = err
+                    }
+                }
+                completion(result)
+            }
+        }
+    }
+
+    // Run one job from start to end, off the main thread
+    private func perform(
+        operation: Operation,
+        file: MediaFile,
+        config: OperationConfig,
+        run: FFmpegRun
+    ) -> Result<URL, FFmpegError> {
+        let ffmpeg = FFmpegService.shared
+        let numberPattern = operation.numberPattern
+
         // Build the ffmpeg arguments for this operation
         let arguments: [String]
         let output: URL
@@ -51,45 +86,69 @@ class OperationExecutor: ObservableObject {
         do {
             (arguments, output) = try buildArguments(operation: operation, file: file, config: config)
         } catch let err as FFmpegError {
-            isProcessing = false
-            error = err
-            completion(.failure(err))
-            return
+            return .failure(err)
         } catch {
-            isProcessing = false
-            let err = FFmpegError.unknownError(error.localizedDescription)
-            self.error = err
-            completion(.failure(err))
-            return
+            return .failure(.unknownError(error.localizedDescription))
         }
 
-        outputURL = output
-
-        // Execute ffmpeg
-        currentProcess = FFmpegService.shared.execute(
-            arguments: arguments,
-            progressHandler: { [weak self] seconds in
-                guard let self = self, self.totalDuration > 0 else { return }
-                self.progress = min(seconds / self.totalDuration, 1.0)
-            },
-            completion: { [weak self] result in
-                self?.isProcessing = false
-                self?.currentProcess = nil
-
-                switch result {
-                case .success(let url):
-                    self?.outputURL = url
-                    completion(.success(url))
-                case .failure(let err):
-                    self?.error = err
-                    // Clean up partial file on error
-                    if let output = self?.outputURL {
-                        try? FileManager.default.removeItem(at: output)
-                    }
-                    completion(.failure(err))
-                }
+        defer {
+            // The clip list for a merge is only needed while ffmpeg runs
+            if operation == .mergeVideos, let input = arguments.firstIndex(of: "-i") {
+                try? FileManager.default.removeItem(atPath: arguments[input + 1])
             }
-        )
+        }
+
+        // Create the output file first. That fails if the name is taken, so from here on
+        // the file is known to be ours. Numbered files are recognized by their date below.
+        var isOurs = numberPattern != nil
+        if numberPattern == nil {
+            let descriptor = open(output.path, O_CREAT | O_EXCL | O_WRONLY, 0o666)
+            if descriptor >= 0 {
+                close(descriptor)
+                isOurs = true
+                run.created(output)
+            } else if errno == EEXIST {
+                return .failure(.processingFailed("Output already exists"))
+            }
+        }
+        let started = Date()
+
+        let error = ffmpeg.execute(arguments: arguments, run: run) { [weak self] seconds in
+            guard let self = self, self.currentRun === run, self.isProcessing, self.totalDuration > 0 else { return }
+            self.progress = min(seconds / self.totalDuration, 1.0)
+        }
+
+        let written = isOurs ? ffmpeg.existingOutputs(output, numberPattern: numberPattern) : []
+        if let error = error {
+            // Clean up partial files on error
+            for url in written where numberPattern == nil || wasCreated(url, after: started) {
+                try? FileManager.default.removeItem(at: url)
+            }
+            return .failure(error)
+        }
+
+        // Exit code 0 alone doesn't prove there is a result
+        if numberPattern == nil {
+            guard fileSize(output) > 0 else {
+                if isOurs { try? FileManager.default.removeItem(at: output) }
+                return .failure(.processingFailed("No output was written"))
+            }
+        } else if written.isEmpty {
+            return .failure(.processingFailed("No output was written"))
+        }
+        return .success(output)
+    }
+
+    // Whether a file was created during a job. File systems round dates by up to 2 seconds.
+    private func wasCreated(_ url: URL, after start: Date) -> Bool {
+        let attributes = try? FileManager.default.attributesOfItem(atPath: url.path)
+        guard let created = attributes?[.creationDate] as? Date else { return false }
+        return created >= start.addingTimeInterval(-2)
+    }
+
+    private func fileSize(_ url: URL) -> Int64 {
+        let attributes = try? FileManager.default.attributesOfItem(atPath: url.path)
+        return attributes?[.size] as? Int64 ?? 0
     }
 
     // Build ffmpeg arguments for each operation type
@@ -100,6 +159,8 @@ class OperationExecutor: ObservableObject {
     ) throws -> ([String], URL) {
         let input = file.url.path
         let ffmpeg = FFmpegService.shared
+        // The source's tracks, read only by the operations that need them
+        lazy var media = ffmpeg.probe(file.url)
 
         switch operation {
 
@@ -117,15 +178,13 @@ class OperationExecutor: ObservableObject {
 
         case .extractAudio:
             // Determine output format based on source
-            let audioExt = detectAudioFormat(from: file.url)
+            let (audioExt, codec) = extractedAudioFormat(media?.mainAudio, url: file.url)
             let output = ffmpeg.generateOutputPath(from: file.url, suffix: "-audio", newExtension: audioExt)
-            return ([
-                "-i", input,
-                "-vn",              // Remove video
-                "-acodec", "copy",  // Copy audio stream
-                "-y",
-                output.path
-            ], output)
+            return (["-i", input]
+                + (media?.mainAudio.map { ["-map", "0:\($0.index)"] } ?? [])
+                + ["-vn"]                   // Remove video
+                + ["-acodec"] + codec       // Copy audio stream where the format allows it
+                + ["-y", output.path], output)
 
         case .replaceAudio:
             guard let audioFile = config.secondaryFile else {
@@ -138,47 +197,52 @@ class OperationExecutor: ObservableObject {
                 "-c:v", "copy",         // Copy video
                 "-map", "0:v:0",        // Use video from first input
                 "-map", "1:a:0",        // Use audio from second input
-                "-shortest",            // End when shortest stream ends
-                "-y",
-                output.path
-            ], output)
+                "-shortest"             // End when shortest stream ends
+            ] + safeDefaultBitrate(for: output, audio: ffmpeg.probe(audioFile)?.audio.first)
+                + ["-y", output.path], output)
 
         case .addAudioLayer:
             guard let audioFile = config.secondaryFile else {
                 throw FFmpegError.unknownError("No audio file selected")
             }
             let output = ffmpeg.generateOutputPath(from: file.url, suffix: "-mixed")
-            return ([
-                "-i", input,
-                "-i", audioFile.path,
-                "-c:v", "copy",
-                "-filter_complex", "amix=inputs=2:duration=first",
-                "-y",
-                output.path
-            ], output)
+            var args = ["-i", input, "-i", audioFile.path, "-c:v", "copy"]
+            if let media = media, media.audio.isEmpty {
+                // Nothing to mix with: the chosen file becomes the sound, up to the video's end
+                args += ["-map", "0:V:0?", "-map", "1:a:0"]
+                    + safeDefaultBitrate(for: output, audio: ffmpeg.probe(audioFile)?.audio.first)
+                if let duration = media.duration {
+                    args += ["-t", formatTime(duration)]
+                }
+            } else {
+                args += ["-filter_complex", "[0:a:0][1:a:0]amix=inputs=2:duration=first[a]",
+                         "-map", "0:V:0?", "-map", "[a]"]
+                    + safeDefaultBitrate(for: output, audio: media?.audio.first)
+            }
+            args += subtitleMap(for: output, media: media)
+            return (args + ["-y", output.path], output)
 
         // MARK: - Format Operations
 
         case .changeContainer:
             let targetFormat = config.targetFormat ?? "mp4"
             let output = ffmpeg.generateOutputPath(from: file.url, suffix: "", newExtension: targetFormat)
-            return ([
-                "-i", input,
-                "-c", "copy",       // Copy all streams
-                "-y",
-                output.path
-            ], output)
+            return (["-i", input]
+                + allAudioMap(for: output, media: media)
+                + ["-c", "copy"]    // Copy all streams
+                + hevcTag(for: output, media: media)
+                + ["-y", output.path], output)
 
         case .compress:
             let crf = config.compressionPreset.crfValue
-            let output = ffmpeg.generateOutputPath(from: file.url, suffix: "-compressed")
+            let output = ffmpeg.generateOutputPath(from: file.url, suffix: "-compressed", newExtension: h264Extension(for: file))
             return ([
                 "-i", input,
                 "-c:v", "libx264",
                 "-crf", String(crf),
                 "-preset", "medium",
                 "-c:a", "aac",
-                "-b:a", "128k",
+                "-b:a", aacBitrate(for: media?.mainAudio, wanted: 128),
                 "-y",
                 output.path
             ], output)
@@ -190,7 +254,7 @@ class OperationExecutor: ObservableObject {
                 "-i", input,
                 "-c:v", "prores_ks",
                 "-profile:v", String(profile),
-                "-c:a", "pcm_s16le",
+                "-c:a", (media?.mainAudio?.bitDepth ?? 0) > 16 ? "pcm_s24le" : "pcm_s16le",
                 "-y",
                 output.path
             ], output)
@@ -212,11 +276,11 @@ class OperationExecutor: ObservableObject {
                 "-f", "segment",
                 "-reset_timestamps", "1",
                 "-y",
-                output.path
+                ffmpeg.outputArgument(output, numberPattern: operation.numberPattern)
             ], output)
 
         case .splitBySeconds:
-            let seconds = config.splitSeconds
+            let seconds = max(1, config.splitSeconds)
             let output = ffmpeg.generateOutputPath(from: file.url, suffix: "-part%03d")
             return ([
                 "-i", input,
@@ -226,12 +290,12 @@ class OperationExecutor: ObservableObject {
                 "-f", "segment",
                 "-reset_timestamps", "1",
                 "-y",
-                output.path
+                ffmpeg.outputArgument(output, numberPattern: operation.numberPattern)
             ], output)
 
         case .splitBySize:
             // Estimate segment duration based on file size and bitrate
-            let targetMB = config.splitSizeMB
+            let targetMB = max(1, config.splitSizeMB)
             let fileSizeMB = Double(file.fileSize) / (1024 * 1024)
             guard let duration = file.duration, fileSizeMB > 0 else {
                 throw FFmpegError.unknownError("Cannot determine video duration or size")
@@ -247,19 +311,18 @@ class OperationExecutor: ObservableObject {
                 "-f", "segment",
                 "-reset_timestamps", "1",
                 "-y",
-                output.path
+                ffmpeg.outputArgument(output, numberPattern: operation.numberPattern)
             ], output)
 
         // MARK: - Audio-only Operations
 
         case .normalizeAudio:
             let output = ffmpeg.generateOutputPath(from: file.url, suffix: "-normalized")
-            return ([
-                "-i", input,
-                "-af", "loudnorm=I=-16:TP=-1.5:LRA=11",
-                "-y",
-                output.path
-            ], output)
+            return (["-i", input,
+                     "-af", "loudnorm=I=-16:TP=-1.5:LRA=11" + sourceRateFilter(media?.mainAudio)]
+                + audioQuality(for: output, audio: media?.mainAudio)
+                + coverArt(for: output, media: media)
+                + ["-y", output.path], output)
 
         case .convertAudioFormat:
             let targetFormat = config.targetAudioFormat ?? "mp3"
@@ -272,7 +335,7 @@ class OperationExecutor: ObservableObject {
             case "mp3":
                 args += ["-c:a", "libmp3lame", "-q:a", "2"]
             case "aac", "m4a":
-                args += ["-c:a", "aac", "-b:a", "192k"]
+                args += ["-c:a", "aac", "-b:a", aacBitrate(for: media?.mainAudio)]
             case "wav":
                 args += ["-c:a", "pcm_s16le"]
             case "flac":
@@ -281,6 +344,7 @@ class OperationExecutor: ObservableObject {
                 args += ["-c:a", "copy"]
             }
 
+            args += coverArt(for: output, media: media)
             args += ["-y", output.path]
             return (args, output)
 
@@ -295,11 +359,13 @@ class OperationExecutor: ObservableObject {
                 args = ["-ss", formatTime(config.trimStart)] + args
             }
 
-            // Add end time/duration
+            // Add the length to keep. "-to" would count from the start time, not from the
+            // beginning of the video.
             if config.trimEnd > config.trimStart {
-                args += ["-to", formatTime(config.trimEnd)]
+                args += ["-t", formatTime(config.trimEnd - config.trimStart)]
             }
 
+            args += allAudioMap(for: output, media: media)
             args += ["-c", "copy", "-y", output.path]
             return (args, output)
 
@@ -307,29 +373,18 @@ class OperationExecutor: ObservableObject {
             let speed = config.speedMultiplier
             let output = ffmpeg.generateOutputPath(from: file.url, suffix: "-\(speed)x")
 
-            // Video speed filter: setpts=PTS/speed (higher speed = shorter video)
-            // Audio speed filter: atempo (can only go 0.5-2x, so we chain for higher speeds)
-            let videoFilter = "setpts=PTS/\(speed)"
-            let audioFilter = buildAtempoFilter(speed: speed)
-
-            return ([
-                "-i", input,
-                "-filter_complex", "[\(0):v]\(videoFilter)[v];[0:a]\(audioFilter)[a]",
-                "-map", "[v]",
-                "-map", "[a]",
-                "-y",
-                output.path
-            ], output)
+            return (["-i", input] + speedFilters(speed: speed, media: media)
+                + safeDefaultBitrate(for: output, audio: media?.audio.first)
+                + ["-y", output.path], output)
 
         case .reverse:
             let output = ffmpeg.generateOutputPath(from: file.url, suffix: "-reversed")
             return ([
                 "-i", input,
                 "-vf", "reverse",
-                "-af", "areverse",
-                "-y",
-                output.path
-            ], output)
+                "-af", "areverse"
+            ] + safeDefaultBitrate(for: output, audio: media?.mainAudio)
+                + ["-y", output.path], output)
 
         // MARK: - Export Operations
 
@@ -360,9 +415,9 @@ class OperationExecutor: ObservableObject {
             return ([
                 "-i", input,
                 "-vf", videoFilter,
-                "-vsync", "vfr",
+                "-fps_mode", "vfr",
                 "-y",
-                output.path
+                ffmpeg.outputArgument(output, numberPattern: operation.numberPattern)
             ], output)
 
         case .createGIF:
@@ -386,7 +441,8 @@ class OperationExecutor: ObservableObject {
             ], output)
 
         case .videoSummary:
-            let targetDuration = config.summaryDuration
+            // 0 or less would mean an endless speed-up, so it counts as the shortest length offered
+            let targetDuration = config.summaryDuration > 0 ? config.summaryDuration : 5
             guard let duration = file.duration, duration > 0 else {
                 throw FFmpegError.unknownError("Cannot determine video duration")
             }
@@ -397,50 +453,33 @@ class OperationExecutor: ObservableObject {
 
             if speedFactor <= 1 {
                 // Video is already short enough, just copy
-                return ([
-                    "-i", input,
-                    "-c", "copy",
-                    "-y",
-                    output.path
-                ], output)
+                return (["-i", input]
+                    + allAudioMap(for: output, media: media)
+                    + ["-c", "copy", "-y", output.path], output)
             }
 
             // Speed up the video
-            let videoFilter = "setpts=PTS/\(speedFactor)"
-            let audioFilter = buildAtempoFilter(speed: speedFactor)
-
-            return ([
-                "-i", input,
-                "-filter_complex", "[0:v]\(videoFilter)[v];[0:a]\(audioFilter)[a]",
-                "-map", "[v]",
-                "-map", "[a]",
-                "-y",
-                output.path
-            ], output)
+            return (["-i", input] + speedFilters(speed: speedFactor, media: media)
+                + safeDefaultBitrate(for: output, audio: media?.audio.first)
+                + ["-y", output.path], output)
 
         // MARK: - Additional Audio Operations
 
         case .adjustVolume:
             let volume = config.volumeAdjustment
             let output = ffmpeg.generateOutputPath(from: file.url, suffix: "-volume")
-            return ([
-                "-i", input,
-                "-af", "volume=\(volume)",
-                "-c:v", "copy",
-                "-y",
-                output.path
-            ], output)
+            return (["-i", input, "-af", "volume=\(volume)", "-c:v", "copy"]
+                + audioQuality(for: output, audio: media?.mainAudio)
+                + ["-y", output.path], output)
 
         case .removeSilence:
             let output = ffmpeg.generateOutputPath(from: file.url, suffix: "-nosilence")
             // silenceremove: remove silence at start and end, then remove internal silence
-            return ([
-                "-i", input,
-                "-af", "silenceremove=start_periods=1:start_silence=0.5:start_threshold=-50dB:detection=peak,areverse,silenceremove=start_periods=1:start_silence=0.5:start_threshold=-50dB:detection=peak,areverse",
-                "-c:v", "copy",
-                "-y",
-                output.path
-            ], output)
+            return (["-i", input,
+                     "-af", "silenceremove=start_periods=1:start_silence=0.5:start_threshold=-50dB:detection=peak,areverse,silenceremove=start_periods=1:start_silence=0.5:start_threshold=-50dB:detection=peak,areverse",
+                     "-c:v", "copy"]
+                + audioQuality(for: output, audio: media?.mainAudio)
+                + ["-y", output.path], output)
 
         case .enhanceAudio:
             let preset = config.enhanceAudioPreset
@@ -455,22 +494,10 @@ class OperationExecutor: ObservableObject {
 
             // For video files, copy video stream and process audio
             // For audio files, just process audio
-            if file.isVideo {
-                return ([
-                    "-i", input,
-                    "-af", preset.audioFilter,
-                    "-c:v", "copy",
-                    "-y",
-                    output.path
-                ], output)
-            } else {
-                return ([
-                    "-i", input,
-                    "-af", preset.audioFilter,
-                    "-y",
-                    output.path
-                ], output)
-            }
+            return (["-i", input, "-af", preset.audioFilter + sourceRateFilter(media?.mainAudio)]
+                + (file.isVideo ? ["-c:v", "copy"] : coverArt(for: output, media: media))
+                + audioQuality(for: output, audio: media?.mainAudio)
+                + ["-y", output.path], output)
 
         // MARK: - Additional Format Operations
 
@@ -524,7 +551,7 @@ class OperationExecutor: ObservableObject {
 
         case .createProxy:
             let resolution = config.proxyResolution
-            let output = ffmpeg.generateOutputPath(from: file.url, suffix: "-proxy")
+            let output = ffmpeg.generateOutputPath(from: file.url, suffix: "-proxy", newExtension: h264Extension(for: file))
 
             // Determine scale based on resolution
             let scale: String
@@ -547,7 +574,7 @@ class OperationExecutor: ObservableObject {
                 "-preset", "ultrafast",
                 "-crf", "23",
                 "-c:a", "aac",
-                "-b:a", "128k",
+                "-b:a", aacBitrate(for: media?.mainAudio, wanted: 128),
                 "-y",
                 output.path
             ], output)
@@ -647,6 +674,7 @@ class OperationExecutor: ObservableObject {
                 "-i", input,
                 "-vf", "fps=\(fps),scale=320:-1,tile=\(cols)x\(rows)",
                 "-frames:v", "1",
+                "-update", "1",     // The name is a plain name, even if it contains a "%"
                 "-y",
                 output.path
             ], output)
@@ -665,9 +693,13 @@ class OperationExecutor: ObservableObject {
             let tempDir = FileManager.default.temporaryDirectory
             let concatFile = tempDir.appendingPathComponent("concat_\(UUID().uuidString).txt")
 
-            var concatContent = "file '\(file.url.path)'\n"
-            for video in videos {
-                concatContent += "file '\(video.path)'\n"
+            var concatContent = ""
+            for path in [file.url.path] + videos.map(\.path) {
+                // The list has one file per line, so a name with a line break can't be in it
+                guard !path.contains(where: \.isNewline) else {
+                    throw FFmpegError.processingFailed("File name contains a line break")
+                }
+                concatContent += "file '\(path.replacingOccurrences(of: "'", with: "'\\''"))'\n"
             }
 
             try? concatContent.write(to: concatFile, atomically: true, encoding: .utf8)
@@ -688,10 +720,13 @@ class OperationExecutor: ObservableObject {
 
             let output = ffmpeg.generateOutputPath(from: file.url, suffix: "-subtitled")
 
-            // Escape special characters in path for ffmpeg filter
+            // Escape special characters in path for ffmpeg filter: first for the filter's own
+            // options, then for the quotes around the path
             let escapedPath = subtitleFile.path
+                .replacingOccurrences(of: "\\", with: "\\\\")
                 .replacingOccurrences(of: ":", with: "\\:")
                 .replacingOccurrences(of: "'", with: "\\'")
+                .replacingOccurrences(of: "'", with: "'\\''")
 
             return ([
                 "-i", input,
@@ -732,15 +767,153 @@ class OperationExecutor: ObservableObject {
                 position = "main_w-overlay_w-10:main_h-overlay_h-10"
             }
 
+            // Keep the main video's sound and length. The overlay's sound is only used when the
+            // main video has none.
+            let audioMap: String
+            if let media = media, let mainAudio = media.mainAudio {
+                audioMap = allAudioFits(output, media: media) ? "0:a" : "0:\(mainAudio.index)"
+            } else {
+                audioMap = media == nil ? "0:a:0?" : "1:a:0?"
+            }
             return ([
                 "-i", input,
                 "-i", pipVideo.path,
-                "-filter_complex", "[1:v]scale=\(sizeRatio):-1[pip];[0:v][pip]overlay=\(position)",
-                "-c:a", "copy",
-                "-y",
-                output.path
-            ], output)
+                "-filter_complex", "[1:v]scale=\(sizeRatio):-1[pip];[0:v][pip]overlay=\(position)[v]",
+                "-map", "[v]",
+                "-map", audioMap]
+                + subtitleMap(for: output, media: media)
+                + ["-c:a", "copy"]
+                + (media?.duration.map { ["-t", formatTime($0)] } ?? [])
+                + ["-y", output.path], output)
         }
+    }
+
+    // MARK: - Track helpers
+
+    // Bitrate for ffmpeg's AAC encoder. In ffmpeg 9.1 it can loop forever when sound follows
+    // digital silence, for mono at about 4 bits per sample: 192k at 44.1 and 48 kHz, 128k at
+    // 32 kHz, 64k at 16 kHz. Rates in between are encoded at the nearest of these. 152k is safe
+    // at every rate, so 192k is only for stereo and up at 32 kHz or more.
+    func aacBitrate(for audio: MediaInfo.Stream?, wanted: Int = 192) -> String {
+        let channels = audio?.channels ?? 0
+        let sampleRate = audio?.sampleRate ?? 0
+        if wanted <= 152 {
+            return channels == 1 && (27_000...39_000).contains(sampleRate) ? "152k" : "\(wanted)k"
+        }
+        return channels >= 2 && sampleRate >= 32_000 ? "\(wanted)k" : "152k"
+    }
+
+    // ffmpeg's own AAC bitrate is 64k for mono, which has the same problem around 16 kHz
+    private func safeDefaultBitrate(for output: URL, audio: MediaInfo.Stream?) -> [String] {
+        guard ["m4a", "aac", "mp4", "m4v", "mov"].contains(output.pathExtension.lowercased()),
+              let audio = audio, audio.channels == 1, (13_500...19_500).contains(audio.sampleRate) else { return [] }
+        return ["-b:a", aacBitrate(for: audio)]
+    }
+
+    // Encoder settings for audio that keeps its format but has to be encoded again. ffmpeg's
+    // defaults (16-bit, 128 kbps) are used only where the source isn't better.
+    private func audioQuality(for output: URL, audio: MediaInfo.Stream?) -> [String] {
+        guard let audio = audio else { return [] }
+        switch output.pathExtension.lowercased() {
+        case "wav":
+            let codec = audio.codec_name ?? ""
+            return ["pcm_s24le", "pcm_s32le", "pcm_f32le", "pcm_f64le"].contains(codec) ? ["-c:a", codec] : []
+        case "mp3", "avi":
+            guard audio.bitRate > 128_000 else { return [] }
+            let bitrate = [160, 192, 224, 256].first { $0 * 1000 >= audio.bitRate } ?? 320
+            return ["-b:a", "\(bitrate)k"]
+        case "m4a", "aac", "mp4", "m4v", "mov":
+            // The AAC default is about 64 kbps per channel. Allow for sources that average a bit more.
+            let channels = audio.channels ?? 0
+            guard (1...2).contains(channels), audio.bitRate > channels * 75_000 else {
+                return safeDefaultBitrate(for: output, audio: audio)
+            }
+            return ["-b:a", aacBitrate(for: audio)]
+        default:
+            return []
+        }
+    }
+
+    // loudnorm works at 192 kHz: go back to the source's sample rate after it
+    private func sourceRateFilter(_ audio: MediaInfo.Stream?) -> String {
+        guard let rate = audio?.sampleRate, rate > 0 else { return "" }
+        return ",aresample=\(rate)"
+    }
+
+    // Keep an audio file's cover art where the format has a place for it. Without this ffmpeg
+    // tries to turn the picture into a video track.
+    private func coverArt(for output: URL, media: MediaInfo?) -> [String] {
+        let pictures = media?.streams.filter { $0.codec_type == "video" } ?? []
+        switch output.pathExtension.lowercased() {
+        case "mp3", "m4a", "flac":
+            return pictures.allSatisfy { $0.isCover && ["mjpeg", "png"].contains($0.codec_name ?? "") } ? ["-c:v", "copy"] : []
+        default:
+            return pictures.allSatisfy(\.isCover) ? ["-vn"] : []
+        }
+    }
+
+    // ffmpeg copies one audio track unless told otherwise. Name all of them when the target can
+    // hold them all, and leave the choice to ffmpeg when it can't.
+    private func allAudioMap(for output: URL, media: MediaInfo?) -> [String] {
+        guard let media = media, media.audio.count > 1, media.video.count == 1,
+              allAudioFits(output, media: media) else { return [] }
+        return ["-map", "0:V", "-map", "0:a"] + subtitleMap(for: output, media: media)
+    }
+
+    // Whether every audio track can be copied into the output. One that can't, like Apple's
+    // spatial audio in an MKV, makes ffmpeg refuse the whole file.
+    private func allAudioFits(_ output: URL, media: MediaInfo) -> Bool {
+        let pcm = ["pcm_s16le", "pcm_s24le", "pcm_s32le", "pcm_s16be", "pcm_s24be", "pcm_s32be", "pcm_f32le", "pcm_f64le"]
+        var formats = ["aac", "ac3", "alac"]
+        var lowestMP3Rate = 0
+        switch output.pathExtension.lowercased() {
+        case "m4v":
+            break
+        case "mp4":
+            formats += ["mp3", "eac3"]
+            lowestMP3Rate = 16_000
+        case "mov":
+            formats += ["mp3", "eac3"] + pcm
+        case "mkv":
+            formats += ["mp3", "mp2", "eac3", "dts", "truehd", "flac", "opus", "vorbis", "pcm_u8"] + pcm
+        default:
+            return false
+        }
+        return media.audio.allSatisfy {
+            formats.contains($0.codec_name ?? "") && ($0.codec_name != "mp3" || $0.sampleRate >= lowestMP3Rate)
+        }
+    }
+
+    // Once tracks are named, ffmpeg no longer adds the subtitle track it puts in an MKV by itself
+    private func subtitleMap(for output: URL, media: MediaInfo?) -> [String] {
+        let textFormats = ["subrip", "ass", "ssa", "webvtt", "mov_text", "text"]
+        guard output.pathExtension.lowercased() == "mkv",
+              let track = media?.subtitles.first(where: { textFormats.contains($0.codec_name ?? "") }) else { return [] }
+        return ["-map", "0:\(track.index)"]
+    }
+
+    // Apple's players only open H.265 in an MP4 or MOV when it is tagged hvc1
+    private func hevcTag(for output: URL, media: MediaInfo?) -> [String] {
+        guard ["mp4", "mov"].contains(output.pathExtension.lowercased()),
+              let video = media?.video, !video.isEmpty,
+              video.allSatisfy({ $0.codec_name == "hevc" && !["hvc1", "dvh1"].contains($0.codec_tag_string) }) else { return [] }
+        return ["-tag:v", "hvc1"]
+    }
+
+    // WebM can't hold the H.264 and AAC that Compress and Create Proxy write
+    private func h264Extension(for file: MediaFile) -> String? {
+        file.fileExtension == "webm" ? "mp4" : nil
+    }
+
+    // Speed up or slow down video and, if there is any, audio
+    private func speedFilters(speed: Double, media: MediaInfo?) -> [String] {
+        // Video speed filter: setpts=PTS/speed (higher speed = shorter video)
+        // Audio speed filter: atempo (can only go 0.5-2x, so we chain for higher speeds)
+        let videoFilter = "[0:v]setpts=PTS/\(speed)[v]"
+        if media?.audio.isEmpty == true {
+            return ["-filter_complex", videoFilter, "-map", "[v]"]
+        }
+        return ["-filter_complex", "\(videoFilter);[0:a]\(buildAtempoFilter(speed: speed))[a]", "-map", "[v]", "-map", "[a]"]
     }
 
     // Format seconds to HH:MM:SS.mmm
@@ -754,6 +927,7 @@ class OperationExecutor: ObservableObject {
     // Build atempo filter chain for speed changes
     // atempo only supports 0.5-2.0x, so we chain multiple for higher speeds
     func buildAtempoFilter(speed: Double) -> String {
+        guard speed.isFinite, speed > 0 else { return "atempo=1.0" }  // The loops below would never end
         if speed >= 0.5 && speed <= 2.0 {
             return "atempo=\(speed)"
         } else if speed > 2.0 {
@@ -783,10 +957,31 @@ class OperationExecutor: ObservableObject {
         }
     }
 
+    // File type and codec settings for a separate audio file. Most tracks can be copied as they
+    // are; the rest are encoded to AAC, or to WAV if they are uncompressed.
+    private func extractedAudioFormat(_ audio: MediaInfo.Stream?, url: URL) -> (String, [String]) {
+        guard let audio = audio, let codec = audio.codec_name else {
+            return (detectAudioFormat(from: url), ["copy"])
+        }
+        switch codec {
+        case "aac", "mp3", "mp2", "opus", "flac", "ac3", "eac3":
+            return (codec, ["copy"])
+        case "vorbis":
+            return ("ogg", ["copy"])
+        case "alac":
+            return ("m4a", ["copy"])
+        case "pcm_s16le", "pcm_s24le", "pcm_s32le", "pcm_f32le", "pcm_f64le":
+            return ("wav", ["copy"])
+        case _ where codec.hasPrefix("pcm_"):
+            return ("wav", [audio.bitDepth > 16 ? "pcm_s24le" : "pcm_s16le"])
+        default:
+            return ("m4a", ["aac", "-b:a", aacBitrate(for: audio)])
+        }
+    }
+
     // Detect audio format from video file
     func detectAudioFormat(from url: URL) -> String {
-        // Default to AAC for most video files
-        // In a real implementation, we'd use ffprobe to detect the actual codec
+        // Fallback for when ffprobe can't read the file: AAC for most video files
         let ext = url.pathExtension.lowercased()
         switch ext {
         case "mkv":

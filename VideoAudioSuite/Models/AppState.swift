@@ -234,16 +234,7 @@ class AppState: ObservableObject {
 
     // Check if ffmpeg is available on this system
     func checkFFmpegInstallation() {
-        // Check common installation paths directly
-        let possiblePaths = [
-            "/opt/homebrew/bin/ffmpeg",     // Apple Silicon Homebrew
-            "/usr/local/bin/ffmpeg",         // Intel Homebrew
-            "/usr/bin/ffmpeg"                // System
-        ]
-
-        let found = possiblePaths.contains { path in
-            FileManager.default.fileExists(atPath: path)
-        }
+        let found = FFmpegService.shared.installedFolder != nil
 
         DispatchQueue.main.async {
             self.ffmpegInstalled = found

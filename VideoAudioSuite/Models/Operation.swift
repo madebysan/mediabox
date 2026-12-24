@@ -182,6 +182,18 @@ enum Operation: String, CaseIterable {
         }
     }
 
+    // The number patterns operations add to a file name when they write several files
+    static let numberPatterns = ["%03d", "%04d"]
+
+    // The pattern this operation numbers its files with, or nil if it writes one file
+    var numberPattern: String? {
+        switch self {
+        case .splitByParts, .splitBySeconds, .splitBySize: return "%03d"
+        case .extractFrames: return "%04d"
+        default: return nil
+        }
+    }
+
     // Whether this operation requires a second file
     var requiresSecondFile: Bool {
         switch self {
