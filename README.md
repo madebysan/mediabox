@@ -5,7 +5,7 @@
 <p>A free ffmpeg app for Mac.<br>
 Convert, compress, trim and batch-process video and audio by drag and drop.</p>
 
-<p><strong>Version 2.0.1</strong> · macOS 13+ · Apple Silicon & Intel</p>
+<p><strong>Version 2.1.1</strong> · macOS 13+ · Apple Silicon & Intel</p>
 
 <p>
   <img src="https://img.shields.io/badge/Swift-f05138" alt="Swift">

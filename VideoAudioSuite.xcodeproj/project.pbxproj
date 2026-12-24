@@ -533,7 +533,7 @@
 				CODE_SIGN_ENTITLEMENTS = VideoAudioSuite/VideoAudioSuite.entitlements;
 				CODE_SIGN_STYLE = Automatic;
 				COMBINE_HIDPI_IMAGES = YES;
-				CURRENT_PROJECT_VERSION = 3;
+				CURRENT_PROJECT_VERSION = 4;
 				DEAD_CODE_STRIPPING = YES;
 				DEVELOPMENT_TEAM = QAMM2A6WRQ;
 				ENABLE_HARDENED_RUNTIME = YES;
@@ -547,7 +547,7 @@
 					"$(inherited)",
 					"@executable_path/../Frameworks",
 				);
-				MARKETING_VERSION = 2.1;
+				MARKETING_VERSION = 2.1.1;
 				PRODUCT_BUNDLE_IDENTIFIER = com.mediatoolssuite.app;
 				PRODUCT_MODULE_NAME = Media_Tools_Suite;
 				PRODUCT_NAME = Mediabox;
@@ -564,7 +564,7 @@
 				CODE_SIGN_ENTITLEMENTS = VideoAudioSuite/VideoAudioSuite.entitlements;
 				CODE_SIGN_STYLE = Automatic;
 				COMBINE_HIDPI_IMAGES = YES;
-				CURRENT_PROJECT_VERSION = 3;
+				CURRENT_PROJECT_VERSION = 4;
 				DEAD_CODE_STRIPPING = YES;
 				DEVELOPMENT_TEAM = QAMM2A6WRQ;
 				ENABLE_HARDENED_RUNTIME = YES;
@@ -578,7 +578,7 @@
 					"$(inherited)",
 					"@executable_path/../Frameworks",
 				);
-				MARKETING_VERSION = 2.1;
+				MARKETING_VERSION = 2.1.1;
 				PRODUCT_BUNDLE_IDENTIFIER = com.mediatoolssuite.app;
 				PRODUCT_MODULE_NAME = Media_Tools_Suite;
 				PRODUCT_NAME = Mediabox;
