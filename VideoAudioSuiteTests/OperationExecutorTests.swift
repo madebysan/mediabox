@@ -223,7 +223,7 @@ final class OperationExecutorTests: XCTestCase {
         let ssIndex = args.firstIndex(of: "-ss")!
         let iIndex = args.firstIndex(of: "-i")!
         XCTAssertTrue(ssIndex < iIndex, "-ss should come before -i for fast seeking")
-        XCTAssertTrue(args.contains("-to"), "Should have -to flag")
+        XCTAssertTrue(args.contains("-t"), "Should have the length to keep")
         XCTAssertTrue(args.contains("-c"), "Should have codec flag")
         XCTAssertTrue(output.lastPathComponent.contains("-trimmed"))
     }
@@ -234,7 +234,7 @@ final class OperationExecutorTests: XCTestCase {
         config.trimEnd = 30.0
         let (args, _) = try build(.trim, config: config)
         XCTAssertFalse(args.contains("-ss"), "Should not have -ss when start is 0")
-        XCTAssertTrue(args.contains("-to"), "Should have -to flag")
+        XCTAssertTrue(args.contains("-t"), "Should have the length to keep")
     }
 
     func testSpeedChange() throws {
@@ -385,7 +385,7 @@ final class OperationExecutorTests: XCTestCase {
         let filterValue = args[args.index(after: vfIndex)]
         // 10 frames from 120s = fps=0.083...
         XCTAssertTrue(filterValue.hasPrefix("fps="), "Should have fps filter")
-        XCTAssertTrue(args.contains("-vsync"), "Should have vsync flag")
+        XCTAssertTrue(args.contains("-fps_mode"), "Should have fps_mode flag")
         XCTAssertEqual(output.pathExtension, "png")
     }
 
@@ -519,7 +519,7 @@ final class OperationExecutorTests: XCTestCase {
         config.targetAudioFormat = "aac"
         let (args, output) = try build(.convertAudioFormat, file: TestFixtures.audioFile, config: config)
         XCTAssertTrue(args.contains("aac"), "Should use AAC codec")
-        XCTAssertTrue(args.contains("192k"), "Should use 192k bitrate")
+        XCTAssertTrue(args.contains("152k"), "Should use the safe bitrate when the source can't be read")
         XCTAssertEqual(output.pathExtension, "aac")
     }
 

@@ -14,7 +14,7 @@ class BatchExecutor: ObservableObject {
     @Published var currentFileName: String = ""
     @Published var results: [UUID: BatchResult] = [:]
 
-    private var currentProcess: Process? = nil
+    private var batchID = UUID()  // Tells the current batch from callbacks of an earlier one
     private var isCancelled = false
     private var filesToProcess: [BatchFile] = []
     private var operation: Operation? = nil
@@ -43,6 +43,7 @@ class BatchExecutor: ObservableObject {
         }
 
         // Reset state
+        batchID = UUID()
         isRunning = true
         isCancelled = false
         currentIndex = 0
@@ -88,9 +89,18 @@ class BatchExecutor: ObservableObject {
 
         // Use the existing OperationExecutor to build arguments
         let executor = OperationExecutor.shared
+        let batchID = self.batchID
 
         executor.execute(operation: operation, file: file, config: config) { [weak self] result in
             guard let self = self else { return }
+
+            // A cancelled job that ends after a newer batch started only settles its own file
+            guard self.batchID == batchID else {
+                if case .failure(let error) = result, !self.filesToProcess.contains(batchFile) {
+                    appState.updateFileStatus(batchFile, status: .failed, error: error)
+                }
+                return
+            }
 
             switch result {
             case .success(let outputURL):
@@ -98,6 +108,10 @@ class BatchExecutor: ObservableObject {
             case .failure(let error):
                 self.recordFailure(for: batchFile, error: error, appState: appState)
             }
+
+            // An ffmpeg that ignored Cancel never reported back before it could be forced to
+            // stop. Don't pull the user out of the workspace for it.
+            if self.isCancelled && executor.wasForced { return }
 
             // Move to next file
             self.currentIndex += 1
@@ -111,6 +125,9 @@ class BatchExecutor: ObservableObject {
 
     // Observe progress from OperationExecutor
     private func observeProgress(executor: OperationExecutor) {
+        let batchID = self.batchID
+        let index = currentIndex
+
         // Poll progress periodically since OperationExecutor publishes to its own progress
         Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { [weak self] timer in
             guard let self = self else {
@@ -119,7 +136,7 @@ class BatchExecutor: ObservableObject {
             }
 
             // Stop polling when we move to next file or finish
-            if !executor.isProcessing || self.isCancelled {
+            if !executor.isProcessing || self.isCancelled || self.batchID != batchID || self.currentIndex != index {
                 timer.invalidate()
                 return
             }

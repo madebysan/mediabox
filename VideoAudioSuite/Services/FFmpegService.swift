@@ -6,27 +6,29 @@ class FFmpegService {
 
     private init() {}
 
-    // Get the path to ffmpeg
-    private var ffmpegPath: String {
-        // Try common locations
-        let paths = [
-            "/opt/homebrew/bin/ffmpeg",     // Apple Silicon Homebrew
-            "/usr/local/bin/ffmpeg",         // Intel Homebrew
-            "/usr/bin/ffmpeg"                // System
-        ]
+    // Folders searched for ffmpeg, in order. Homebrew's ffmpeg-full comes first: it is the
+    // one that can burn subtitles, and Homebrew keeps it out of the usual bin folder.
+    var searchFolders = [
+        "/opt/homebrew/opt/ffmpeg-full/bin",  // Apple Silicon Homebrew, ffmpeg-full
+        "/usr/local/opt/ffmpeg-full/bin",     // Intel Homebrew, ffmpeg-full
+        "/opt/homebrew/bin",                  // Apple Silicon Homebrew
+        "/usr/local/bin",                     // Intel Homebrew
+        "/usr/bin"                            // System
+    ]
 
-        for path in paths {
-            if FileManager.default.fileExists(atPath: path) {
-                return path
-            }
-        }
-
-        return "ffmpeg"  // Fall back to PATH
+    // The folder ffmpeg is installed in, or nil if it can't be found
+    var installedFolder: String? {
+        searchFolders.first { FileManager.default.fileExists(atPath: "\($0)/ffmpeg") }
     }
 
-    // Get the path to ffprobe
-    private var ffprobePath: String {
-        return ffmpegPath.replacingOccurrences(of: "ffmpeg", with: "ffprobe")
+    // Get the path to ffmpeg
+    var ffmpegPath: String {
+        installedFolder.map { "\($0)/ffmpeg" } ?? "ffmpeg"  // Fall back to PATH
+    }
+
+    // Get the path to ffprobe (installed next to ffmpeg)
+    var ffprobePath: String {
+        installedFolder.map { "\($0)/ffprobe" } ?? "ffprobe"
     }
 
     // Get media duration using ffprobe
@@ -67,12 +69,33 @@ class FFmpegService {
         }
     }
 
-    // Execute an ffmpeg command
+    // Read the tracks of a file with ffprobe. Returns nil if the file can't be read.
+    func probe(_ url: URL) -> MediaInfo? {
+        let task = Process()
+        task.launchPath = ffprobePath
+        task.arguments = ["-v", "error", "-show_streams", "-show_format", "-of", "json", url.path]
+
+        let pipe = Pipe()
+        task.standardOutput = pipe
+        task.standardError = FileHandle.nullDevice
+
+        do {
+            try task.run()
+        } catch {
+            return nil
+        }
+        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        task.waitUntilExit()
+        return try? JSONDecoder().decode(MediaInfo.self, from: data)
+    }
+
+    // Run an ffmpeg command and wait for it to end. Returns nil when it worked.
+    // Call it off the main thread; progress is reported on the main thread.
     func execute(
         arguments: [String],
-        progressHandler: @escaping (Double) -> Void,
-        completion: @escaping (Result<URL, FFmpegError>) -> Void
-    ) -> Process {
+        run: FFmpegRun,
+        progressHandler: @escaping (Double) -> Void
+    ) -> FFmpegError? {
         let task = Process()
         task.launchPath = ffmpegPath
         task.arguments = arguments
@@ -81,51 +104,51 @@ class FFmpegService {
         task.standardError = errorPipe
         task.standardOutput = FileHandle.nullDevice
 
-        // Monitor progress from stderr (ffmpeg outputs progress there)
-        errorPipe.fileHandleForReading.readabilityHandler = { handle in
-            let data = handle.availableData
-            if let output = String(data: data, encoding: .utf8) {
-                // Parse progress from ffmpeg output
-                // Example: "frame= 100 fps=30 ... time=00:00:03.33 ..."
-                if let timeRange = output.range(of: "time="),
-                   let endRange = output.range(of: " ", range: timeRange.upperBound..<output.endIndex) {
-                    let timeString = String(output[timeRange.upperBound..<endRange.lowerBound])
-                    if let seconds = self.parseTimeString(timeString) {
-                        DispatchQueue.main.async {
-                            progressHandler(seconds)
-                        }
-                    }
-                }
-            }
-        }
-
-        task.terminationHandler = { process in
-            errorPipe.fileHandleForReading.readabilityHandler = nil
-
-            DispatchQueue.main.async {
-                if process.terminationStatus == 0 {
-                    // Find output file from arguments (usually last argument)
-                    if let outputPath = arguments.last {
-                        completion(.success(URL(fileURLWithPath: outputPath)))
-                    } else {
-                        completion(.failure(.unknownError("No output file specified")))
-                    }
-                } else {
-                    // Read error output
-                    let errorData = errorPipe.fileHandleForReading.readDataToEndOfFile()
-                    let errorString = String(data: errorData, encoding: .utf8) ?? "Unknown error"
-                    completion(.failure(.processingFailed(errorString)))
-                }
-            }
-        }
+        let ended = DispatchSemaphore(value: 0)
+        task.terminationHandler = { _ in ended.signal() }
 
         do {
-            try task.run()
+            guard try run.start(task) else {
+                return .processingFailed("")  // Cancelled before it started
+            }
         } catch {
-            completion(.failure(.launchFailed(error.localizedDescription)))
+            return .launchFailed(error.localizedDescription)
         }
 
-        return task
+        // Monitor progress from stderr (ffmpeg outputs progress there)
+        var skippedClip: String? = nil
+        var previous = ""
+        while true {
+            let data = errorPipe.fileHandleForReading.availableData
+            if data.isEmpty { break }
+            let output = String(decoding: data, as: UTF8.self)
+
+            // Parse progress from ffmpeg output
+            // Example: "frame= 100 fps=30 ... time=00:00:03.33 ..."
+            if let timeRange = output.range(of: "time="),
+               let endRange = output.range(of: " ", range: timeRange.upperBound..<output.endIndex) {
+                let timeString = String(output[timeRange.upperBound..<endRange.lowerBound])
+                if let seconds = parseTimeString(timeString) {
+                    DispatchQueue.main.async {
+                        progressHandler(seconds)
+                    }
+                }
+            }
+
+            // When merging, ffmpeg leaves out a clip it can't open and still exits with 0
+            if let range = (previous + output).range(
+                of: "\\[[^\\[\\]@]*concat @ [^\\]]*\\] Impossible to open .*", options: .regularExpression
+            ) {
+                skippedClip = String((previous + output)[range])
+            }
+            previous = String(output.suffix(200))
+        }
+        ended.wait()
+
+        if let skippedClip = skippedClip {
+            return .processingFailed(skippedClip)
+        }
+        return task.terminationStatus == 0 ? nil : .processingFailed("")
     }
 
     // Parse time string like "00:01:23.45" to seconds
@@ -146,11 +169,14 @@ class FFmpegService {
         let filename = inputURL.deletingPathExtension().lastPathComponent
         let ext = newExtension ?? inputURL.pathExtension
 
+        // Only a pattern in the operation's own suffix numbers the files
+        let numberPattern = Operation.numberPatterns.first { suffix.contains($0) }
+
         var outputURL = directory.appendingPathComponent("\(filename)\(suffix).\(ext)")
 
         // Handle filename conflicts
         var counter = 2
-        while outputExists(outputURL) {
+        while outputExists(outputURL, numberPattern: numberPattern) {
             outputURL = directory.appendingPathComponent("\(filename)\(suffix)-\(counter).\(ext)")
             counter += 1
         }
@@ -158,19 +184,139 @@ class FFmpegService {
         return outputURL
     }
 
-    // Whether an output is taken. Numbered outputs ("-part%03d", "-frame%04d") count as
-    // taken when their first file exists (parts start at 0, frames at 1), so a second
-    // split or frame export never overwrites the first.
-    func outputExists(_ url: URL) -> Bool {
+    // Whether an output is taken. A numbered output ("-part%03d", "-frame%04d") is taken when
+    // any file of that set exists, so a second split or frame export never overwrites a piece
+    // that was kept from the first.
+    func outputExists(_ url: URL, numberPattern: String?) -> Bool {
+        !existingOutputs(url, numberPattern: numberPattern).isEmpty
+    }
+
+    // The files on disk that belong to an output: the file itself, or every numbered file.
+    // numberPattern is the pattern the operation added. The same text elsewhere in the path is
+    // part of the user's own file name.
+    func existingOutputs(_ url: URL, numberPattern: String?) -> [URL] {
+        let name = url.lastPathComponent
+        guard let pattern = numberPattern, let range = name.range(of: pattern, options: .backwards) else {
+            return FileManager.default.fileExists(atPath: url.path) ? [url] : []
+        }
+        let prefix = name[..<range.lowerBound].lowercased()
+        let suffix = name[range.upperBound...].lowercased()
+        let folder = url.deletingLastPathComponent()
+        guard let names = try? FileManager.default.contentsOfDirectory(atPath: folder.path) else {
+            // The folder can't be listed: look for the first files of a set (parts start at 0, frames at 1)
+            return [0, 1].map { folder.appendingPathComponent(name.replacingCharacters(in: range, with: String(format: pattern, $0))) }
+                .filter { FileManager.default.fileExists(atPath: $0.path) }
+        }
+        return names.filter { candidate in
+            let lowercased = candidate.lowercased()
+            guard lowercased.hasPrefix(prefix), lowercased.hasSuffix(suffix) else { return false }
+            let number = lowercased.dropFirst(prefix.count).dropLast(suffix.count)
+            return !number.isEmpty && number.allSatisfy { $0.isASCII && $0.isNumber }
+        }.map { folder.appendingPathComponent($0) }
+    }
+
+    // The path to hand to ffmpeg for an output. ffmpeg expands every "%" in a numbered path,
+    // so the ones from the user's own folder and file names are doubled.
+    func outputArgument(_ url: URL, numberPattern: String?) -> String {
         let path = url.path
-        guard let range = path.range(of: "%0[0-9]+d", options: .regularExpression) else {
-            return FileManager.default.fileExists(atPath: path)
+        guard let pattern = numberPattern, let range = path.range(of: pattern, options: .backwards) else {
+            return path
         }
-        let width = Int(path[range].dropFirst(2).dropLast()) ?? 3
-        return [0, 1].contains { index in
-            let numbered = path.replacingCharacters(in: range, with: String(format: "%0\(width)d", index))
-            return FileManager.default.fileExists(atPath: numbered)
+        return path[..<range.lowerBound].replacingOccurrences(of: "%", with: "%%") + path[range.lowerBound...]
+    }
+}
+
+// One ffmpeg job. Each job stops only its own process.
+final class FFmpegRun {
+    // How long a cancelled ffmpeg gets to stop by itself
+    static let stopTimeout: TimeInterval = 2
+
+    private let lock = NSLock()
+    private var process: Process? = nil
+    private var isCancelled = false
+    private var forced = false
+    private var output: URL? = nil
+
+    // Whether ffmpeg ignored the cancel and had to be killed
+    var wasForced: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return forced
+    }
+
+    // Note the file this job created, so Cancel can remove it even if the app quits right after
+    func created(_ url: URL) {
+        lock.lock()
+        defer { lock.unlock() }
+        output = url
+    }
+
+    // Start the process, unless the job was cancelled first
+    func start(_ task: Process) throws -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !isCancelled else { return false }
+        try task.run()
+        process = task
+        return true
+    }
+
+    // Ask ffmpeg to stop, then force it if it is still running after a short wait
+    func cancel() {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !isCancelled else { return }
+        isCancelled = true
+        guard let task = process, task.isRunning else { return }
+        if let output = output { try? FileManager.default.removeItem(at: output) }
+        task.terminate()
+        DispatchQueue.global().asyncAfter(deadline: .now() + Self.stopTimeout) {
+            self.lock.lock()
+            defer { self.lock.unlock() }
+            guard task.isRunning else { return }
+            self.forced = true
+            kill(task.processIdentifier, SIGKILL)
         }
+    }
+}
+
+// What ffprobe reports about a file
+struct MediaInfo: Decodable {
+    struct Stream: Decodable {
+        let index: Int
+        let codec_type: String?
+        let codec_name: String?
+        let codec_tag_string: String?
+        let sample_rate: String?
+        let channels: Int?
+        let bits_per_sample: Int?
+        let bits_per_raw_sample: String?
+        let bit_rate: String?
+        let disposition: [String: Int]?
+
+        var sampleRate: Int { Int(sample_rate ?? "") ?? 0 }
+        var bitRate: Int { Int(bit_rate ?? "") ?? 0 }
+        var bitDepth: Int { max(bits_per_sample ?? 0, Int(bits_per_raw_sample ?? "") ?? 0) }
+        var isCover: Bool { disposition?["attached_pic"] == 1 }
+        var isDefault: Bool { disposition?["default"] == 1 }
+    }
+
+    struct Format: Decodable {
+        let duration: String?
+    }
+
+    let streams: [Stream]
+    let format: Format?
+
+    var duration: Double? { format?.duration.flatMap(Double.init) }
+    var audio: [Stream] { streams.filter { $0.codec_type == "audio" } }
+    var video: [Stream] { streams.filter { $0.codec_type == "video" && !$0.isCover } }
+    var covers: [Stream] { streams.filter { $0.codec_type == "video" && $0.isCover } }
+    var subtitles: [Stream] { streams.filter { $0.codec_type == "subtitle" } }
+
+    // The audio track ffmpeg uses when none is named: a default track first, then the most channels
+    var mainAudio: Stream? {
+        audio.max { ($0.isDefault ? 1 : 0, $0.channels ?? 0) < ($1.isDefault ? 1 : 0, $1.channels ?? 0) }
     }
 }
 

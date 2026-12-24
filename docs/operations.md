@@ -19,10 +19,10 @@ All 31 operations and the supported formats. The short version is the [README](.
 
 ### Format
 - Change container (MP4, MOV, MKV): fast, no re-encoding
-- Compress video (quality presets)
+- Compress video (quality presets; WebM files come out as MP4)
 - Convert to ProRes
 - Resize video (4K, 1080p, 720p, 480p, 360p, or custom)
-- Create proxy: low-res copies for smoother editing
+- Create proxy: low-res copies for smoother editing (WebM files come out as MP4)
 
 ### Edit
 - Trim (start to end time)
@@ -46,7 +46,7 @@ All 31 operations and the supported formats. The short version is the [README](.
 
 ### Overlay
 - Merge videos (combine multiple files)
-- Burn subtitles (.srt hardcoded into video)
+- Burn subtitles (.srt hardcoded into video): needs `brew install ffmpeg-full`, because the regular Homebrew ffmpeg leaves this feature out
 - Picture-in-Picture (with position and size options)
 
 ## Supported formats
