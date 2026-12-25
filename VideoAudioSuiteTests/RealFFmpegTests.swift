@@ -88,6 +88,11 @@ final class RealFFmpegTests: XCTestCase {
         }
         if XCTWaiter.wait(for: [done], timeout: timeout) != .completed {
             executor.cancel()
+            // A stuck ffmpeg ignores the cancel and is killed a moment later. Wait for that: if the
+            // test run ended first, ffmpeg would stay behind and use a whole CPU core for days.
+            let deadline = Date(timeIntervalSinceNow: FFmpegRun.stopTimeout + 3)
+            while result == nil, Date() < deadline { RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.05)) }
+            result = nil
         }
         return try XCTUnwrap(result, "\(operation.name) didn't finish")
     }
